@@ -27,7 +27,8 @@ private val playbackClient: okhttp3.OkHttpClient by lazy {
     com.nuvio.tv.livetv.data.ForgivingTls.applyTo(
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS),
+        allowHostnameMismatch = true,
     ).build()
 }
 

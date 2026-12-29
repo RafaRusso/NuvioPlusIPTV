@@ -37,7 +37,7 @@ internal object LiveDns {
         .followSslRedirects(true)
 
     val client: OkHttpClient by lazy {
-        ForgivingTls.applyTo(baseClientBuilder()).build()
+        ForgivingTls.applyTo(baseClientBuilder(), allowHostnameMismatch = true).build()
     }
 
     /** Strict TLS client (same DNS, timeouts and redirects, no [ForgivingTls]) for DRM license traffic. */
@@ -58,9 +58,9 @@ internal object LiveDns {
         return false
     }
 
-    /** True when a System-DNS connection should fall back to [client] (DNS miss or untrusted TLS chain). */
+    /** True when a System-DNS media connection should fall back to [client] (DNS miss or TLS/hostname failure). */
     fun shouldFallback(error: Throwable?): Boolean =
-        notFound(error) || ForgivingTls.isTlsHandshakeFailure(error)
+        notFound(error) || ForgivingTls.isTlsHandshakeFailure(error, allowHostnameMismatch = true)
 
     /**
      * Wraps the Live TV player's normal connection so it follows the DNS setting.
