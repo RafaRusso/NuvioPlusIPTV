@@ -52,23 +52,25 @@ class StalkerMediaPolicy internal constructor(
     @Synchronized
     fun httpFactory(): HttpDataSource.Factory {
         factory?.let { return it }
-        val baseline = OkHttpClient.Builder()
-            .followRedirects(true).followSslRedirects(true)
-            .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
-            .dns(com.nuvio.tv.livetv.data.ForkDns.provider)
-            .addNetworkInterceptor { chain ->
-                observe(chain.call())
-                val request = chain.request()
-                val scoped = headersFor(request.url.toString(), secureContext(chain.call(), request.url.isHttps)) {
-                    chain.call().isCanceled() || Thread.currentThread().isInterrupted
+        val baseline = com.nuvio.tv.livetv.data.ForgivingTls.applyTo(
+            OkHttpClient.Builder()
+                .followRedirects(true).followSslRedirects(true)
+                .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
+                .dns(com.nuvio.tv.livetv.data.ForkDns.provider)
+                .addNetworkInterceptor { chain ->
+                    observe(chain.call())
+                    val request = chain.request()
+                    val scoped = headersFor(request.url.toString(), secureContext(chain.call(), request.url.isHttps)) {
+                        chain.call().isCanceled() || Thread.currentThread().isInterrupted
+                    }
+                    val next = request.newBuilder()
+                    SCOPED_HEADERS.forEach { next.removeHeader(it) }
+                    scoped.forEach { (key, value) -> next.header(key, value) }
+                    if (scoped.keys.none { it.equals("User-Agent", true) })
+                        next.header("User-Agent", com.nuvio.tv.livetv.data.LiveTvRepository.DEFAULT_UA)
+                    chain.proceed(next.build())
                 }
-                val next = request.newBuilder()
-                SCOPED_HEADERS.forEach { next.removeHeader(it) }
-                scoped.forEach { (key, value) -> next.header(key, value) }
-                if (scoped.keys.none { it.equals("User-Agent", true) })
-                    next.header("User-Agent", com.nuvio.tv.livetv.data.LiveTvRepository.DEFAULT_UA)
-                chain.proceed(next.build())
-            }.build()
+        ).build()
         client = baseline
         return OkHttpDataSource.Factory(VpnHttpClient.wrap(baseline)).also { factory = it }
     }

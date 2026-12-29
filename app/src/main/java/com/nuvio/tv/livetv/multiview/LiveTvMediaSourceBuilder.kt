@@ -210,23 +210,32 @@ internal class LiveTvMediaSourceBuilder(
                 headers, drm.licenseHeaders, caseInsensitiveOverrides = strictDrm,
             )
             // Factory defaults are merged into license requests by Media3. A separate strict
-            // factory prevents the stream's Authorization/Cookie from leaking to a license host.
-            val licenseHttp = if (strictDrm) {
-                val userAgent = licenseHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            // factory prevents the stream's Authorization/Cookie from leaking to a license host,
+            // and DRM license requests always keep strict TLS verification.
+            val licenseFactoryHeaders = if (strictDrm) licenseHeaders else headers
+            val licenseUserAgent = if (strictDrm) {
+                licenseHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
                     ?: LiveTvRepository.DEFAULT_UA
-                com.nuvio.tv.core.vpn.protectHttpFactory(
-                    LiveDns.httpFactory(
-                        DefaultHttpDataSource.Factory()
-                            .setUserAgent(userAgent)
-                            .setDefaultRequestProperties(licenseHeaders.filterKeys { !it.equals("User-Agent", true) })
-                            .setAllowCrossProtocolRedirects(true)
-                            .setConnectTimeoutMs(15_000)
-                            .setReadTimeoutMs(20_000),
-                        licenseHeaders, userAgent,
-                    ),
-                    licenseHeaders, userAgent,
-                )
-            } else http
+            } else {
+                headers["User-Agent"] ?: LiveTvRepository.DEFAULT_UA
+            }
+            val licenseDefaultProps = if (strictDrm) {
+                licenseHeaders.filterKeys { !it.equals("User-Agent", true) }
+            } else {
+                headers.filterKeys { it != "User-Agent" }
+            }
+            val licenseHttp = com.nuvio.tv.core.vpn.protectHttpFactory(
+                LiveDns.httpFactory(
+                    DefaultHttpDataSource.Factory()
+                        .setUserAgent(licenseUserAgent)
+                        .setDefaultRequestProperties(licenseDefaultProps)
+                        .setAllowCrossProtocolRedirects(true)
+                        .setConnectTimeoutMs(15_000)
+                        .setReadTimeoutMs(20_000),
+                    licenseFactoryHeaders, licenseUserAgent, forgivingTls = false,
+                ),
+                licenseFactoryHeaders, licenseUserAgent, forgivingTls = false,
+            )
             factory.setDrmSessionManagerProvider(
                 androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider().apply { setDrmHttpDataSourceFactory(licenseHttp) }
             )

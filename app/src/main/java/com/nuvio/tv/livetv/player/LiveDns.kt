@@ -10,6 +10,7 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.nuvio.tv.core.network.IPv4FirstDns
 import com.nuvio.tv.livetv.data.DnsChoice
+import com.nuvio.tv.livetv.data.ForgivingTls
 import com.nuvio.tv.livetv.data.ForkDns
 import okhttp3.OkHttpClient
 import java.net.UnknownHostException
@@ -17,24 +18,31 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Live TV's own connections (channels, Multiview, catch-up, rewind, recordings) follow the DNS
- * setting, like movies and the phone app already do.
+ * setting, like movies and the phone app already do, and fall back to [ForgivingTls] when an older
+ * TV can't verify a stream server's certificate chain.
  *
- * - Cloudflare or Google chosen: these connections use the app's lookup.
- * - "System" (the default): the TV's normal connection is kept exactly as before; only when the
- *   normal lookup can't find a provider's server is it tried again with the app's lookup
- *   (which retries provider servers with Cloudflare, then Google).
+ * - Cloudflare or Google chosen: these connections use the app's lookup and [ForgivingTls].
+ * - "System" (the default): the TV's normal connection is kept exactly as before; when the normal
+ *   lookup can't find a provider's server or the TV can't validate the server's certificate chain
+ *   (including after an HTTP -> HTTPS redirect), it retries with the app's client.
  * - VPN on: the app's lookup hands back to the normal one by itself, so nothing changes there.
  */
 @OptIn(UnstableApi::class)
 internal object LiveDns {
+    private fun baseClientBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
+        .dns(IPv4FirstDns(ForkDns.playback))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+
     val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(IPv4FirstDns(ForkDns.playback))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+        ForgivingTls.applyTo(baseClientBuilder()).build()
+    }
+
+    /** Strict TLS client (same DNS, timeouts and redirects, no [ForgivingTls]) for DRM license traffic. */
+    internal val strictClient: OkHttpClient by lazy {
+        baseClientBuilder().build()
     }
 
     /** True when the user picked Cloudflare or Google. */
@@ -50,16 +58,23 @@ internal object LiveDns {
         return false
     }
 
+    /** True when a System-DNS connection should fall back to [client] (DNS miss or untrusted TLS chain). */
+    fun shouldFallback(error: Throwable?): Boolean =
+        notFound(error) || ForgivingTls.isTlsHandshakeFailure(error)
+
     /**
      * Wraps the Live TV player's normal connection so it follows the DNS setting.
      * [normal] keeps its own settings (timeouts, redirects, headers) for "System".
+     * Pass [forgivingTls] = `false` for sensitive endpoints (such as DRM license servers) that must
+     * keep strict system TLS verification.
      */
     fun httpFactory(
         normal: DefaultHttpDataSource.Factory,
         headers: Map<String, String>,
         userAgent: String,
+        forgivingTls: Boolean = true,
     ): HttpDataSource.Factory {
-        val own = OkHttpDataSource.Factory(client)
+        val own = OkHttpDataSource.Factory(if (forgivingTls) client else strictClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers.filterKeys { !it.equals("User-Agent", true) })
         return object : HttpDataSource.Factory {
@@ -70,15 +85,20 @@ internal object LiveDns {
             }
 
             override fun createDataSource(): HttpDataSource =
-                Source(normal.createDataSource(), own.createDataSource())
+                Source(normal.createDataSource(), own.createDataSource(), forgivingTls)
         }
     }
 
-    private class Source(private val normal: HttpDataSource, private val own: HttpDataSource) : HttpDataSource {
+    private class Source(
+        private val normal: HttpDataSource,
+        private val own: HttpDataSource,
+        private val forgivingTls: Boolean,
+    ) : HttpDataSource {
         private var active: HttpDataSource = normal
+        private var fallback = false
 
         override fun open(dataSpec: DataSpec): Long {
-            if (chosen()) {
+            if (chosen() || fallback) {
                 active = own
                 return own.open(dataSpec)
             }
@@ -86,10 +106,11 @@ internal object LiveDns {
             return try {
                 normal.open(dataSpec)
             } catch (failure: HttpDataSource.HttpDataSourceException) {
-                if (!notFound(failure)) throw failure
+                val retry = if (forgivingTls) shouldFallback(failure) else notFound(failure)
+                if (!retry) throw failure
                 runCatching { normal.close() }
                 active = own
-                own.open(dataSpec)
+                own.open(dataSpec).also { fallback = true }
             }
         }
 

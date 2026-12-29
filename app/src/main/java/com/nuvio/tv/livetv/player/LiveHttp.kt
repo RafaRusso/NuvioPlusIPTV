@@ -21,7 +21,8 @@ object LiveHttp {
         var current = url
         var secureContext = URL(url).protocol.equals("https", true)
         var hops = 0
-        // The DNS setting: Cloudflare/Google always, "System" only after the normal lookup can't find the server.
+        // The DNS setting: Cloudflare/Google always, "System" only after the normal lookup can't
+        // find the server or the TV can't verify the server's certificate chain.
         var ownLookup = LiveDns.chosen()
         while (true) {
             val requestHeaders = if (policy == null) headers else StalkerMediaPolicy.withoutPortalHeaders(headers) + policy.headersFor(current, secureContext)
@@ -38,15 +39,12 @@ object LiveHttp {
             val code = try {
                 opening?.invoke(c)
                 c.responseCode
-            } catch (notFound: java.net.UnknownHostException) {
-                if (ownLookup) {
-                    if (opening != null) c.disconnect()
-                    throw notFound
-                }
-                c.disconnect()
-                ownLookup = true
-                continue
             } catch (failure: java.io.IOException) {
+                if (!ownLookup && LiveDns.shouldFallback(failure)) {
+                    c.disconnect()
+                    ownLookup = true
+                    continue
+                }
                 if (opening != null) c.disconnect()
                 throw failure
             }
