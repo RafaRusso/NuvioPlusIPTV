@@ -7,8 +7,10 @@ import java.security.SecureRandom
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
@@ -63,24 +65,58 @@ internal object ForgivingTls {
         }.getOrNull()
     }
 
-    /** Configures [builder] with [socketFactory] and [trustManager] when available, keeping hostname verification intact. */
-    fun applyTo(builder: OkHttpClient.Builder): OkHttpClient.Builder {
+    private val defaultHostnameVerifier: HostnameVerifier by lazy { OkHttpClient().hostnameVerifier }
+
+    /**
+     * Hostname verifier for Live TV media streams: runs OkHttp's normal verifier first and only
+     * allows a name mismatch (for example a provider's XUI.one server presenting a generic cert on
+     * a literal IP address) after logging it once per host and certificate subject.
+     */
+    val hostnameVerifier: HostnameVerifier = HostnameVerifier { hostname, session ->
+        if (defaultHostnameVerifier.verify(hostname, session)) return@HostnameVerifier true
+        val who = runCatching {
+            (session.peerCertificates.firstOrNull() as? X509Certificate)?.subjectX500Principal?.name
+        }.getOrNull().orEmpty()
+        runCatching { Log.w(TAG, "Certificate name mismatch for Live TV stream ($hostname vs $who), allowed anyway") }
+        // Once per host + server cert subject, not on every segment.
+        if (reported.add("host:$hostname:$who")) runCatching {
+            com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
+                "A Live TV stream server's certificate name didn't match ($hostname); allowed anyway: $who"
+            )
+        }
+        true
+    }
+
+    /**
+     * Configures [builder] with [socketFactory] and [trustManager] when available.
+     * Hostname verification stays strict by default; pass [allowHostnameMismatch] = `true` only
+     * for Live TV media stream clients (never for DRM licenses, playlists, add-ons or Nuvio APIs).
+     */
+    fun applyTo(
+        builder: OkHttpClient.Builder,
+        allowHostnameMismatch: Boolean = false,
+    ): OkHttpClient.Builder {
         val tm = trustManager
         val sf = socketFactory
         if (tm != null && sf != null) builder.sslSocketFactory(sf, tm)
+        if (allowHostnameMismatch) builder.hostnameVerifier(hostnameVerifier)
         return builder
     }
 
     /**
      * True when [error] looks like a TLS handshake or certificate trust failure (for example an
-     * older TV rejecting a newer CA chain). Hostname mismatches ([javax.net.ssl.SSLPeerUnverifiedException])
-     * are intentionally excluded so the server's name stays verified.
+     * older TV rejecting a newer CA chain). Hostname mismatches ([SSLPeerUnverifiedException])
+     * are only included when [allowHostnameMismatch] is `true`.
      */
-    fun isTlsHandshakeFailure(error: Throwable?): Boolean {
+    fun isTlsHandshakeFailure(
+        error: Throwable?,
+        allowHostnameMismatch: Boolean = false,
+    ): Boolean {
         var e = error
         var depth = 0
         while (e != null && depth++ < 8) {
             if (e is SSLHandshakeException || e is CertificateException || e is CertPathValidatorException) return true
+            if (allowHostnameMismatch && e is SSLPeerUnverifiedException) return true
             e = e.cause
         }
         return false

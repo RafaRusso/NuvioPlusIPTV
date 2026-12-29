@@ -10,8 +10,11 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import com.nuvio.stalker.StalkerMediaAuthorization
 import com.nuvio.tv.core.vpn.protectHttpFactory
+import com.nuvio.tv.livetv.data.AddonChannels
 import com.nuvio.tv.livetv.data.ForgivingTls
 import com.nuvio.tv.livetv.model.DrmInfo
+import com.nuvio.tv.livetv.model.LiveChannel
+import com.nuvio.tv.livetv.model.LiveTvLoadReport
 import com.nuvio.tv.livetv.multiview.LiveTvMediaSourceBuilder
 import com.nuvio.tv.livetv.stalker.StalkerMediaPolicy
 import com.nuvio.vpn.android.VpnHttpClient
@@ -20,6 +23,7 @@ import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -51,6 +55,8 @@ import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 /**
  * Verifies ForgivingTls fallback across Live TV playback transports (LiveDns, LiveHttp,
@@ -62,6 +68,8 @@ import javax.net.ssl.SSLPeerUnverifiedException
 @Config(manifest = Config.NONE, sdk = [34])
 class LiveTvForgivingTlsTest {
     private lateinit var serverSsl: SSLContext
+    private lateinit var fixtureTrustManager: X509TrustManager
+    private lateinit var fixtureClientSsl: SSLContext
 
     @Before
     fun setUp() {
@@ -72,7 +80,10 @@ class LiveTvForgivingTlsTest {
         }
         val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             .apply { init(keys, password) }.keyManagers
+        fixtureTrustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            .apply { init(keys) }.trustManagers.filterIsInstance<X509TrustManager>().first()
         serverSsl = SSLContext.getInstance("TLS").apply { init(keyManagers, null, null) }
+        fixtureClientSsl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(fixtureTrustManager), null) }
     }
 
     @After
@@ -113,13 +124,14 @@ class LiveTvForgivingTlsTest {
         assertTrue(ForgivingTls.isTlsHandshakeFailure(certFailure))
         assertFalse(ForgivingTls.isTlsHandshakeFailure(dnsFailure))
         assertFalse(ForgivingTls.isTlsHandshakeFailure(hostnameMismatch))
+        assertTrue(ForgivingTls.isTlsHandshakeFailure(hostnameMismatch, allowHostnameMismatch = true))
         assertFalse(ForgivingTls.isTlsHandshakeFailure(timeout))
         assertFalse(ForgivingTls.isTlsHandshakeFailure(null))
 
         assertTrue(LiveDns.shouldFallback(certPathFailure))
         assertTrue(LiveDns.shouldFallback(certFailure))
         assertTrue(LiveDns.shouldFallback(dnsFailure))
-        assertFalse(LiveDns.shouldFallback(hostnameMismatch))
+        assertTrue(LiveDns.shouldFallback(hostnameMismatch))
         assertFalse(LiveDns.shouldFallback(timeout))
     }
 
@@ -217,37 +229,49 @@ class LiveTvForgivingTlsTest {
     }
 
     @Test
-    fun `hostname mismatch is still rejected under both System and Custom DNS`() {
-        // Certificate SAN is IP:127.0.0.1 only, so connecting to 127.0.0.2 must fail hostname verification.
+    fun `Live TV media streams accept hostname mismatch under System DNS, Custom DNS and HTTP 302 redirect and log once`() {
+        // Certificate SAN is IP:127.0.0.1 only, simulating an IPTV server (e.g. XUI.one) on a literal IP.
         val mismatchedAddress = InetAddress.getByName("127.0.0.2")
         for (customDns in listOf(false, true)) {
             mockkObject(LiveDns)
             every { LiveDns.chosen() } returns customDns
             try {
-                MockWebServer().use { secure ->
-                    secure.useHttps(serverSsl.socketFactory, false)
-                    secure.start(mismatchedAddress, 0)
-                    secure.enqueue(MockResponse().setBody("must-not-be-read"))
-                    val mismatched = secure.url("/seg.ts").newBuilder().host("127.0.0.2").build().toString()
-                    val normal = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-                    val source = LiveDns.httpFactory(normal, emptyMap(), "LiveTvTest/1.0").createDataSource()
+                MockWebServer().use { plain ->
+                    MockWebServer().use { secure ->
+                        secure.useHttps(serverSsl.socketFactory, false)
+                        secure.start(mismatchedAddress, 0)
+                        val target = secure.url("/auth/seg.ts").newBuilder().host("127.0.0.2").build().toString()
+                        plain.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target))
+                        if (!customDns) {
+                            plain.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target))
+                        }
+                        secure.enqueue(MockResponse().setBody("redirected-mismatch-$customDns"))
+                        secure.enqueue(MockResponse().setBody("direct-mismatch-$customDns"))
 
-                    val thrown = assertThrows(HttpDataSource.HttpDataSourceException::class.java) {
-                        readAll(source, mismatched)
+                        val normal = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+                        val source = LiveDns.httpFactory(normal, emptyMap(), "LiveTvTest/1.0").createDataSource()
+
+                        assertEquals("redirected-mismatch-$customDns", readAll(source, plain.url("/live/seg.ts").toString()))
+                        assertEquals("direct-mismatch-$customDns", readAll(source, target))
                     }
-                    assertTrue(
-                        "Expected SSLPeerUnverifiedException for customDns=$customDns, got $thrown",
-                        hasCause(thrown, SSLPeerUnverifiedException::class.java),
-                    )
                 }
             } finally {
                 unmockkObject(LiveDns)
             }
         }
+
+        val mismatchLogs = LiveTvLoadReport.lines.value.filter {
+            it.contains("A Live TV stream server's certificate name didn't match (127.0.0.2); allowed anyway:")
+        }
+        assertEquals(
+            "Expected mismatch to be logged once per host+subject, got: $mismatchLogs",
+            1,
+            mismatchLogs.size,
+        )
     }
 
     @Test
-    fun `LiveHttp falls back to ForgivingTls on HTTP 302 redirect to untrusted HTTPS and rejects hostname mismatch`() {
+    fun `LiveHttp falls back to ForgivingTls on HTTP 302 redirect to untrusted HTTPS and hostname mismatch`() {
         mockkStatic(VpnHttpClient::class)
         val fallbackCalls = AtomicInteger(0)
         every { VpnHttpClient.openConnection(any<URL>()) } answers {
@@ -276,7 +300,7 @@ class LiveTvForgivingTlsTest {
             }
         }
 
-        // Custom DNS: uses LiveDns.client (ForgivingTls) directly on the HTTPS redirect.
+        // Custom DNS: uses LiveDns.client (ForgivingTls) directly on the HTTPS stream.
         every { LiveDns.chosen() } returns true
         MockWebServer().use { secure ->
             secure.useHttps(serverSsl.socketFactory, false)
@@ -288,26 +312,24 @@ class LiveTvForgivingTlsTest {
             assertEquals(target, finalUrl)
         }
 
-        // Hostname mismatch must still fail via LiveHttp under both System and Custom DNS.
+        // Media streams via LiveHttp also accept hostname mismatch (e.g. XUI.one on IP) under both DNS modes.
         for (customDns in listOf(false, true)) {
             every { LiveDns.chosen() } returns customDns
             MockWebServer().use { secure ->
                 secure.useHttps(serverSsl.socketFactory, false)
                 secure.start(InetAddress.getByName("127.0.0.2"), 0)
-                secure.enqueue(MockResponse().setBody("must-not-be-read"))
-                val mismatched = secure.url("/bad.ts").newBuilder().host("127.0.0.2").build().toString()
-                assertThrows(
-                    "Expected SSLPeerUnverifiedException for customDns=$customDns",
-                    SSLPeerUnverifiedException::class.java,
-                ) {
-                    LiveHttp.fetch(mismatched, emptyMap())
-                }
+                secure.enqueue(MockResponse().setBody("livehttp-mismatch-$customDns"))
+                val mismatched = secure.url("/seg.ts").newBuilder().host("127.0.0.2").build().toString()
+                val (body, finalUrl) = LiveHttp.fetch(mismatched, emptyMap())
+                assertEquals("livehttp-mismatch-$customDns", body)
+                assertEquals(mismatched, finalUrl)
             }
         }
     }
 
     @Test
-    fun `forgivingTls false rejects untrusted HTTPS under System DNS, Custom DNS and protectHttpFactory`() {
+    fun `forgivingTls false rejects untrusted HTTPS and hostname mismatch under System DNS, Custom DNS and protectHttpFactory`() {
+        val defaultVerifier = OkHttpClient().hostnameVerifier
         for (customDns in listOf(false, true)) {
             mockkObject(LiveDns)
             every { LiveDns.chosen() } returns customDns
@@ -333,12 +355,29 @@ class LiveTvForgivingTlsTest {
             }
         }
 
-        // Strict clients must never use ForgivingTls.socketFactory.
+        // Strict clients must never use ForgivingTls socketFactory or hostnameVerifier.
         assertNotEquals(ForgivingTls.socketFactory, LiveDns.strictClient.sslSocketFactory)
+        assertEquals(defaultVerifier, LiveDns.strictClient.hostnameVerifier)
         val strictPlaybackMethod = Class.forName("com.nuvio.tv.core.vpn.PlaybackVpnKt")
             .getDeclaredMethod("getStrictPlaybackClient").apply { isAccessible = true }
         val strictVpnClient = strictPlaybackMethod.invoke(null) as OkHttpClient
         assertNotEquals(ForgivingTls.socketFactory, strictVpnClient.sslSocketFactory)
+        assertEquals(defaultVerifier, strictVpnClient.hostnameVerifier)
+
+        // Even when the CA is trusted, strict clients must still reject hostname mismatch (127.0.0.2 vs SAN 127.0.0.1).
+        MockWebServer().use { secure ->
+            secure.useHttps(serverSsl.socketFactory, false)
+            secure.start(InetAddress.getByName("127.0.0.2"), 0)
+            val mismatchedUrl = secure.url("/license").newBuilder().host("127.0.0.2").build().toString()
+            for (strict in listOf(LiveDns.strictClient, strictVpnClient)) {
+                val withTrustedCa = strict.newBuilder()
+                    .sslSocketFactory(fixtureClientSsl.socketFactory, fixtureTrustManager)
+                    .build()
+                assertThrows(SSLPeerUnverifiedException::class.java) {
+                    withTrustedCa.newCall(Request.Builder().url(mismatchedUrl).build()).execute().close()
+                }
+            }
+        }
 
         // protectHttpFactory(..., forgivingTls = false) must wire strictPlaybackClient on the protected route.
         val routedFactory = protectHttpFactory(
@@ -358,7 +397,7 @@ class LiveTvForgivingTlsTest {
     }
 
     @Test
-    fun `LiveTvMediaSourceBuilder DRM licenseHttp rejects untrusted HTTPS for both strictDrm true and false`() {
+    fun `LiveTvMediaSourceBuilder DRM licenseHttp rejects untrusted HTTPS and hostname mismatch for both strictDrm true and false`() {
         mockkStatic("com.nuvio.tv.core.vpn.PlaybackVpnKt")
         every { protectHttpFactory(any(), any(), any(), any()) } answers { firstArg() }
 
@@ -392,6 +431,16 @@ class LiveTvForgivingTlsTest {
                             "DRM license must reject untrusted TLS (strictDrm=$strictDrm, customDns=$customDns), got $thrown",
                             hasCause(thrown, SSLHandshakeException::class.java),
                         )
+
+                        // Also reject hostname mismatch on DRM license endpoint.
+                        MockWebServer().use { mismatchedServer ->
+                            mismatchedServer.useHttps(serverSsl.socketFactory, false)
+                            mismatchedServer.start(InetAddress.getByName("127.0.0.2"), 0)
+                            val badLicenseUrl = mismatchedServer.url("/license").newBuilder().host("127.0.0.2").build().toString()
+                            assertThrows(HttpDataSource.HttpDataSourceException::class.java) {
+                                readAll(licenseFactory.createDataSource(), badLicenseUrl)
+                            }
+                        }
                     }
                 } finally {
                     unmockkObject(LiveDns)
@@ -437,17 +486,15 @@ class LiveTvForgivingTlsTest {
     }
 
     @Test
-    fun `LiveDns, PlaybackVpn and StalkerMediaPolicy clients apply ForgivingTls and keep hostname verification`() {
-        val defaultVerifier = OkHttpClient().hostnameVerifier
-
+    fun `LiveDns, PlaybackVpn and StalkerMediaPolicy clients apply ForgivingTls with hostname fallback`() {
         assertSame(ForgivingTls.socketFactory, LiveDns.client.sslSocketFactory)
-        assertEquals(defaultVerifier, LiveDns.client.hostnameVerifier)
+        assertSame(ForgivingTls.hostnameVerifier, LiveDns.client.hostnameVerifier)
 
         val playbackClientMethod = Class.forName("com.nuvio.tv.core.vpn.PlaybackVpnKt")
             .getDeclaredMethod("getPlaybackClient").apply { isAccessible = true }
         val vpnClient = playbackClientMethod.invoke(null) as OkHttpClient
         assertSame(ForgivingTls.socketFactory, vpnClient.sslSocketFactory)
-        assertEquals(defaultVerifier, vpnClient.hostnameVerifier)
+        assertSame(ForgivingTls.hostnameVerifier, vpnClient.hostnameVerifier)
 
         val policy = StalkerMediaPolicy(
             StalkerMediaAuthorization("https://127.0.0.1/portal.php", emptyMap()),
@@ -458,10 +505,87 @@ class LiveTvForgivingTlsTest {
             val stalkerClient = StalkerMediaPolicy::class.java.getDeclaredField("client")
                 .apply { isAccessible = true }.get(policy) as OkHttpClient
             assertSame(ForgivingTls.socketFactory, stalkerClient.sslSocketFactory)
-            assertEquals(defaultVerifier, stalkerClient.hostnameVerifier)
+            assertSame(ForgivingTls.hostnameVerifier, stalkerClient.hostnameVerifier)
             assertNotEquals(OkHttpClient().sslSocketFactory, stalkerClient.sslSocketFactory)
         } finally {
             policy.retire()
+        }
+    }
+
+    @Test
+    fun `AddonChannels client applies ForgivingTls, resolves untrusted HTTPS streams and rejects hostname mismatch`() {
+        val defaultVerifier = OkHttpClient().hostnameVerifier
+        val httpMethod = AddonChannels::class.java.getDeclaredMethod("getHttp").apply { isAccessible = true }
+        val addonClient = httpMethod.invoke(AddonChannels) as OkHttpClient
+        assertSame(ForgivingTls.socketFactory, addonClient.sslSocketFactory)
+        assertEquals(defaultVerifier, addonClient.hostnameVerifier)
+
+        // Untrusted CA with matching SAN (127.0.0.1) succeeds via AddonChannels.http and AddonChannels.pick.
+        MockWebServer().use { secure ->
+            secure.useHttps(serverSsl.socketFactory, false)
+            val base = secure.url("/addon").newBuilder().host("127.0.0.1").build().toString()
+            secure.enqueue(MockResponse().setBody("""{"id":"test.addon","name":"Test"}"""))
+            secure.enqueue(MockResponse().setBody("""{"streams":[{"url":"https://127.0.0.1/live/ch1.m3u8"}]}"""))
+
+            addonClient.newCall(Request.Builder().url("$base/manifest.json").build()).execute().use { resp ->
+                assertTrue(resp.isSuccessful)
+                assertTrue(resp.body!!.string().contains("test.addon"))
+            }
+
+            val refMethod = AddonChannels::class.java.getDeclaredMethod(
+                "ref",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+            ).apply { isAccessible = true }
+            val refUrl = refMethod.invoke(AddonChannels, base, "tv", "ch1") as String
+            val channel = LiveChannel(
+                "ch1", "addon-src", "Synthetic Add-on", "Channel 1", null, null, null,
+                "grp", "Group", 1, refUrl,
+            )
+            try {
+                val picked = runBlocking { AddonChannels.pick(channel) }
+                assertEquals("https://127.0.0.1/live/ch1.m3u8", picked.url)
+            } finally {
+                AddonChannels.forget(channel)
+            }
+        }
+
+        // Hostname mismatch (127.0.0.2 vs SAN 127.0.0.1) must still be rejected and logged to LiveTvLoadReport on pick.
+        MockWebServer().use { secure ->
+            secure.useHttps(serverSsl.socketFactory, false)
+            secure.start(InetAddress.getByName("127.0.0.2"), 0)
+            secure.enqueue(MockResponse().setBody("""{"streams":[]}"""))
+            val mismatchedBase = secure.url("/addon").newBuilder().host("127.0.0.2").build().toString()
+
+            assertThrows(SSLPeerUnverifiedException::class.java) {
+                addonClient.newCall(Request.Builder().url("$mismatchedBase/manifest.json").build()).execute().close()
+            }
+
+            val refMethod = AddonChannels::class.java.getDeclaredMethod(
+                "ref",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+            ).apply { isAccessible = true }
+            val refUrl = refMethod.invoke(AddonChannels, mismatchedBase, "tv", "ch-bad") as String
+            val badChannel = LiveChannel(
+                "ch-bad", "addon-src", "Synthetic Add-on", "Bad Channel", null, null, null,
+                "grp", "Group", 2, refUrl,
+            )
+            try {
+                assertThrows(AddonChannels.AddonLinkException::class.java) {
+                    runBlocking { AddonChannels.pick(badChannel) }
+                }
+                assertTrue(
+                    "Expected fetchLinks failure in LiveTvLoadReport, got: ${LiveTvLoadReport.lines.value}",
+                    LiveTvLoadReport.lines.value.any {
+                        it.contains("Add-on list \"Synthetic Add-on\": stream link couldn't be read")
+                    },
+                )
+            } finally {
+                AddonChannels.forget(badChannel)
+            }
         }
     }
 

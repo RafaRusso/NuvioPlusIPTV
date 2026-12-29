@@ -78,14 +78,15 @@ object AddonChannels {
     private val NOT_A_STREAM = Regex("(?i)support us|donat|buy me a coffee|patreon|ko-fi")
 
     private val http: OkHttpClient by lazy {
-        ForkHttp.builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(2, TimeUnit.MINUTES)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .dns(ForkDns.provider)
-            .build()
+        ForgivingTls.applyTo(
+            ForkHttp.builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .callTimeout(2, TimeUnit.MINUTES)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .dns(ForkDns.provider)
+        ).build()
     }
     private val refreshHttp by lazy { VpnHttpClient.wrapForRefresh(http) }
 
@@ -579,7 +580,14 @@ object AddonChannels {
     private suspend fun fetchLinks(r: Ref, listName: String): List<Link> = withContext(Dispatchers.IO) {
         val (path, query) = split(r.base)
         val url = "$path/stream/${enc(r.type)}/${enc(r.id)}.json$query"
-        val json = try { fetch(url, background = false) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { throw unreachable(listName, e) }
+        val json = try {
+            fetch(url, background = false)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LiveTvLoadReport.add("Add-on list \"$listName\": stream link couldn't be read (${reason(e)})")
+            throw unreachable(listName, e)
+        }
         val streams = json.optJSONArray("streams") ?: JSONArray()
         (0 until streams.length()).mapNotNull { i ->
             val s = streams.optJSONObject(i) ?: return@mapNotNull null

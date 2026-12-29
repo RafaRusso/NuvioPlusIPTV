@@ -69,7 +69,8 @@ class StalkerMediaPolicy internal constructor(
                     if (scoped.keys.none { it.equals("User-Agent", true) })
                         next.header("User-Agent", com.nuvio.tv.livetv.data.LiveTvRepository.DEFAULT_UA)
                     chain.proceed(next.build())
-                }
+                },
+            allowHostnameMismatch = true,
         ).build()
         client = baseline
         return OkHttpDataSource.Factory(VpnHttpClient.wrap(baseline)).also { factory = it }
